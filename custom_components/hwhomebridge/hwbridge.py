@@ -182,7 +182,7 @@ async def start_hw_hilink_bridge(hass: HomeAssistant):
     # 设置A_C（48字节随机字符串）
     # 优先从 device_ac 文件读取已保存的 ac，避免每次启动重新生成
     device_ac_file = os.path.join(hilink_config_dir, 'device_ac')
-    ac = _load_or_create_ac(device_ac_file)
+    ac = await hass.async_add_executor_job(_load_or_create_ac, device_ac_file)
     ac_value = (c_ubyte * 48)(*ac)
     lib.HILINK_SetAutoAc(ac_value, 48)
 
@@ -255,7 +255,7 @@ async def handle_started_event(event):
     # 它内部的原生调用（HilinkSyncBrgDevStatus）现已由 native_async 卸载到
     # 专用线程，因此这里不会再阻塞事件循环 —— 修复前正是这一行把 HA 卡死。
     _LOGGER.info("Starting device discovery from handle_started_event")
-    notify_new_device(ghass)
+    await async_notify_new_device(ghass)
 
     # 设备注册完成后，延迟同步所有设备状态到 HiLink
     # 延迟原因：C 侧在 HilinkSyncBrgDevStatus(3) 后会执行 batch bind，
@@ -596,10 +596,20 @@ def _handle_bridge_status(status):
 
             def _discover_job():
                 global _discovery_in_progress
+
+                async def _run():
+                    global _discovery_in_progress
+                    try:
+                        _LOGGER.info("Gateway back online, re-discovering devices")
+                        await async_notify_new_device(ghass)
+                    finally:
+                        with _discovery_lock:
+                            _discovery_in_progress = False
+
                 try:
-                    _LOGGER.info("Gateway back online, re-discovering devices")
-                    notify_new_device(ghass)
-                finally:
+                    ghass.async_create_task(_run())
+                except Exception as e:
+                    _LOGGER.error(f"Failed to schedule discovery: {e}")
                     with _discovery_lock:
                         _discovery_in_progress = False
 
@@ -754,7 +764,7 @@ def OnGetRoomInfoCB(sn_ptr, roomName_ptr, devName_ptr):
                 # 其次：原始 HA 设备的 name_by_user 或 name
                 orig_entry = None
                 if not dev_name:
-                    orig_entry = dev_reg.devices.get(vd.ha_device_id)
+                    orig_entry = dev_reg.async_get(vd.ha_device_id)
                     if orig_entry:
                         dev_name = orig_entry.name_by_user or orig_entry.name or ""
 
@@ -768,7 +778,7 @@ def OnGetRoomInfoCB(sn_ptr, roomName_ptr, devName_ptr):
                 if bridge_entry and bridge_entry.area_id:
                     area_id = bridge_entry.area_id
                 elif orig_entry is None:
-                    orig_entry = dev_reg.devices.get(vd.ha_device_id)
+                    orig_entry = dev_reg.async_get(vd.ha_device_id)
                 if not area_id and orig_entry and orig_entry.area_id:
                     area_id = orig_entry.area_id
 
@@ -810,13 +820,8 @@ pRoomInfoCB = ROOM_INFO_FUNC(OnGetRoomInfoCB)
 # 设备发现与注册
 # ---------------------------------------------------------------------------
 
-def notify_new_device(hass: HomeAssistant):
-    """发现并注册新设备
-
-    核心改动：使用 ServiceRouter 的聚合逻辑替代原来的
-    逐 entity 注册方式。新的方式按 device 维度注册，
-    一个 HA device 对应一个 VirtualDevice（一个 SN）。
-    """
+def _load_persisted_state() -> None:
+    """加载持久化状态（阻塞 I/O，必须在线程池中执行）。"""
     # 加载持久化的设备列表
     if saved_device_file and os.path.exists(saved_device_file):
         with open(saved_device_file, 'r') as f:
@@ -841,6 +846,20 @@ def notify_new_device(hass: HomeAssistant):
     # 加载实体白名单（配置界面"添加实体"勾选的实体，重启后自动重新注册）
     _load_entity_whitelist()
 
+
+async def async_notify_new_device(hass: HomeAssistant) -> None:
+    """在线程池加载持久化状态后，回到事件循环执行设备发现。"""
+    await hass.async_add_executor_job(_load_persisted_state)
+    notify_new_device(hass)
+
+
+def notify_new_device(hass: HomeAssistant):
+    """发现并注册新设备
+
+    核心改动：使用 ServiceRouter 的聚合逻辑替代原来的
+    逐 entity 注册方式。新的方式按 device 维度注册，
+    一个 HA device 对应一个 VirtualDevice（一个 SN）。
+    """
     # 通过 HA 的 device_registry 和 entity_registry 发现设备
     _discover_and_register_devices(hass)
 
@@ -869,7 +888,7 @@ def _discover_and_register_devices(hass: HomeAssistant):
     entity_reg = er.async_get(hass)
 
     # 获取所有设备（不再限制为特定平台）
-    all_devices = device_reg.devices
+    all_devices = list(device_reg.devices)
 
     _LOGGER.info(f"Starting device discovery, total {len(all_devices)} devices in registry")
 
@@ -889,9 +908,9 @@ def _discover_and_register_devices(hass: HomeAssistant):
     
     # 对每个 device，调用 _register_single_device
     # 注意：注册过程中会向 device registry 写入桥接设备条目，
-    # 必须先快照 key 列表，避免迭代时字典变化
-    for device_id in list(all_devices.keys()):
-        result = _register_single_device(device_id)
+    # 必须先快照列表，避免迭代时字典变化
+    for device in all_devices:
+        result = _register_single_device(device.id)
         if result:
             registered_count += 1
         else:
@@ -1295,11 +1314,11 @@ def handle_device_registry_updated(event):
     # 跳过本集成自己创建的桥接设备条目
     if ghass is not None:
         dev_reg = dr.async_get(ghass)
-        dev_entry = dev_reg.devices.get(device_id)
+        dev_entry = dev_reg.async_get(device_id)
         if dev_entry is not None:
             entries = ghass.config_entries.async_entries(DOMAIN)
             entry_id = entries[0].entry_id if entries else None
-            if entry_id and entry_id in dev_entry.config_entries:
+            if entry_id and dev_entry.config_entry_id == entry_id:
                 for ident in dev_entry.identifiers:
                     if len(ident) == 3 and ident[0] == DOMAIN and ident[1] == entry_id:
                         sn = ident[2]
@@ -1462,7 +1481,7 @@ def _create_bridge_device_entry_async(vd, name: str, model: str, manufacturer: s
                 device_entry.id, disabled_by=None
             )
             _LOGGER.info(f"Cleared residual disabled_by for sn={vd.sn}")
-            device_entry = dev_reg.devices.get(device_entry.id)
+            device_entry = dev_reg.async_get(device_entry.id)
         elif device_entry.disabled_by is not None:
             _disabled_device_sns.add(vd.sn)
             vd.online = False
@@ -1556,7 +1575,7 @@ def _on_device_registry_updated(event):
         return
 
     dev_reg = dr.async_get(ghass)
-    device_entry = dev_reg.devices.get(device_id)
+    device_entry = dev_reg.async_get(device_id)
     if device_entry is None:
         return
 
@@ -1627,8 +1646,8 @@ def _cleanup_all_device_entries_async():
     _cancel_device_registry_listeners.clear()
 
     # 移除所有属于此 config entry 的设备
-    for device in list(dev_reg.devices.values()):
-        if entry_id in device.config_entries:
+    for device in dev_reg.devices:
+        if device.config_entry_id == entry_id:
             dev_reg.async_remove_device(device.id)
 
     _disabled_device_sns.clear()
