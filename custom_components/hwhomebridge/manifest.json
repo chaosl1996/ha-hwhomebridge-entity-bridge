@@ -1,11 +1,14 @@
 {
   "domain": "hwhomebridge",
   "name": "HuaweiHome Bridge (Entity Bridge)",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "config_flow": true,
   "documentation": "https://github.com/chaosl1996/ha-hwhomebridge-entity-bridge",
   "issue_tracker": "https://github.com/chaosl1996/ha-hwhomebridge-entity-bridge/issues",
-  "requirements": ["psutil", "aiofiles"],
+  "requirements": [
+    "psutil",
+    "aiofiles"
+  ],
   "iot_class": "cloud_polling",
   "ssdp": [],
   "zeroconf": [],
