@@ -112,6 +112,15 @@ _discovery_in_progress = False
 # 初始化
 # ---------------------------------------------------------------------------
 
+def _prepare_runtime_config(src_dir: str, dst_dir: str) -> None:
+    """复制随集成发布的固定配置（阻塞 I/O，在线程池中执行）。"""
+    os.makedirs(dst_dir, exist_ok=True)
+    for fname in ('hilink.cfg', 'hilink_bak.cfg'):
+        src = os.path.join(src_dir, fname)
+        if os.path.exists(src):
+            shutil.copy2(src, os.path.join(dst_dir, fname))
+
+
 async def start_hw_hilink_bridge(hass: HomeAssistant):
     """启动 HiLink 桥接"""
     global ghass, lib, service_router
@@ -135,16 +144,12 @@ async def start_hw_hilink_bridge(hass: HomeAssistant):
 
     hilink_config_dir = hass.config.path('.storage', 'hwhomebridge', 'config')
 
-    os.makedirs(hilink_config_dir, exist_ok=True)
-
     # 将随插件发布的固定配置文件复制到运行时目录，C SDK 启动时需要这些文件
     # 始终覆盖：升级后固定配置可能有更新
     fixed_cfg_src_dir = os.path.join(hilink_bridge_path, 'config')
-    for fname in ('hilink.cfg', 'hilink_bak.cfg'):
-        src = os.path.join(fixed_cfg_src_dir, fname)
-        dst = os.path.join(hilink_config_dir, fname)
-        if os.path.exists(src):
-            shutil.copy2(src, dst)
+    await hass.async_add_executor_job(
+        _prepare_runtime_config, fixed_cfg_src_dir, hilink_config_dir
+    )
 
     os.environ['HILINK_CONFIG_DIR'] = hilink_config_dir + '/'
     saved_device_file = os.path.join(hilink_config_dir, 'new_device.txt')
