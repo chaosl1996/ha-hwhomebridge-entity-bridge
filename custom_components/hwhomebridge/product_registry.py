@@ -16,6 +16,7 @@ Product Registry - 产品定义注册表（框架层 + 默认适配器 + 厂家�
 合并规则：厂家适配器字段覆盖默认适配器（非 None 字段覆盖）
 """
 
+import asyncio
 import json
 import os
 import copy
@@ -448,6 +449,17 @@ class ProductRegistry:
 
         return mapping
 
+    @staticmethod
+    def _scan_adapter_files(adapters_dir: str) -> list[str]:
+        """同步扫描适配器目录（阻塞 I/O，必须在线程池中执行）。"""
+        filepaths: list[str] = []
+        for root, dirs, files in os.walk(adapters_dir):
+            dirs.sort()
+            for filename in sorted(files):
+                if filename.endswith('.json'):
+                    filepaths.append(os.path.join(root, filename))
+        return filepaths
+
     async def _load_adapters(self, adapters_dir: str) -> bool:
         """递归扫描适配器目录，加载所有 .json 文件
 
@@ -463,27 +475,23 @@ class ProductRegistry:
         vendor_count = 0
         default_count = 0
 
-        for root, dirs, files in os.walk(adapters_dir):
-            for filename in sorted(files):
-                if not filename.endswith('.json'):
-                    continue
-                filepath = os.path.join(root, filename)
-                try:
-                    async with aiofiles.open(filepath, 'r', encoding='utf-8') as f:
-                        content = await f.read()
-                        data = json.loads(content)
+        for filepath in await asyncio.to_thread(self._scan_adapter_files, adapters_dir):
+            try:
+                async with aiofiles.open(filepath, 'r', encoding='utf-8') as f:
+                    content = await f.read()
+                    data = json.loads(content)
 
-                    adapter = self._parse_adapter(data, filepath)
-                    if adapter is not None:
-                        # 判断是 default 还是 vendor
-                        if os.path.dirname(filepath) == default_dir:
-                            self._defaults[adapter.pid] = adapter
-                            default_count += 1
-                        else:
-                            self._adapters.append(adapter)
-                            vendor_count += 1
-                except (json.JSONDecodeError, IOError) as e:
-                    _LOGGER.error(f"Failed to load adapter {filepath}: {e}")
+                adapter = self._parse_adapter(data, filepath)
+                if adapter is not None:
+                    # 判断是 default 还是 vendor
+                    if os.path.dirname(filepath) == default_dir:
+                        self._defaults[adapter.pid] = adapter
+                        default_count += 1
+                    else:
+                        self._adapters.append(adapter)
+                        vendor_count += 1
+            except (json.JSONDecodeError, IOError) as e:
+                _LOGGER.error(f"Failed to load adapter {filepath}: {e}")
 
         _LOGGER.info(f"Loaded {default_count} default adapters, "
                       f"{vendor_count} vendor adapters from {adapters_dir}")
